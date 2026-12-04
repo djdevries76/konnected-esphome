@@ -53,6 +53,9 @@ namespace secplus_gdo {
         void dump_config() override;
         void on_shutdown() override { gdo_deinit(); }
         void start_gdo() { start_gdo_ = true; }
+        void set_invert_rx(bool invert) { invert_rx_ = invert; }
+        void set_invert_tx(bool invert) { invert_tx_ = invert; }
+        void set_sync_retry_max_ms(uint32_t ms) { sync_retry_max_ms_ = ms; }
 
         // Called from gdo_main_task only
         void queue_event(const gdo_status_t *status, gdo_cb_event_t event, esp_err_t retry_err);
@@ -149,6 +152,11 @@ namespace secplus_gdo {
         GDOSwitch*                                   learn_switch_{nullptr};
         GDOSwitch*                                   toggle_only_switch_{nullptr};
         bool                                         start_gdo_{false};
+        bool                                         invert_rx_{true};
+        bool                                         invert_tx_{true};
+        uint32_t                                     sync_retry_max_ms_{300000};
+        // 0 while synced; otherwise the delay before the next sync attempt
+        uint32_t                                     sync_retry_delay_ms_{0};
 
     }; // GDOComponent
 } // namespace secplus_gdo

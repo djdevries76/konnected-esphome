@@ -19,6 +19,8 @@
 #include "esphome/core/application.h"
 #include "esphome/core/log.h"
 #include "inttypes.h"
+#include <algorithm>
+#include "driver/uart.h"
 
 namespace esphome {
 namespace secplus_gdo {
@@ -30,14 +32,12 @@ namespace secplus_gdo {
     static void gdo_event_handler(const gdo_status_t* status, gdo_cb_event_t event, void *arg) {
         GDOComponent *gdo = static_cast<GDOComponent *>(arg);
 
-        // The sync retry only talks to gdolib, so it stays on this task to keep its ordering;
-        // the result is logged on the main loop
+        // Bump the rolling code here, on gdolib's task, so it is in place before any retry.
+        // The retry itself is scheduled on the main loop with a backoff (see handle_event_):
+        // retrying immediately and forever floods the bus with a status request every 250ms.
         esp_err_t retry_err = ESP_OK;
         if (event == GDO_CB_EVENT_SYNCED && !status->synced) {
             retry_err = gdo_set_rolling_code(status->rolling_code + 100);
-            if (retry_err == ESP_OK) {
-                gdo_sync();
-            }
         }
 
         gdo->queue_event(status, event, retry_err);
@@ -99,10 +99,22 @@ namespace secplus_gdo {
             if (!status->synced) {
                 if (ev.retry_err != ESP_OK) {
                     ESP_LOGE(TAG, "Failed to set rolling code");
-                } else {
-                    ESP_LOGD(TAG, "Rolling code set to %" PRIu32 ", retrying sync", status->rolling_code + 100);
                 }
+                // Back off: 5s, 10s, 20s ... up to sync_retry_max_interval
+                this->sync_retry_delay_ms_ = this->sync_retry_delay_ms_ == 0
+                    ? 5000
+                    : std::min(this->sync_retry_delay_ms_ * 2, this->sync_retry_max_ms_);
+                ESP_LOGW(TAG, "Sync failed, rolling code %" PRIu32 ", retrying in %" PRIu32 "s",
+                         status->rolling_code + 100, this->sync_retry_delay_ms_ / 1000);
+                this->set_timeout("sync_retry", this->sync_retry_delay_ms_, []() {
+                    esp_err_t err = gdo_sync();
+                    if (err != ESP_OK && err != ESP_ERR_INVALID_STATE) {
+                        ESP_LOGE(TAG, "Failed to start sync retry: %s", esp_err_to_name(err));
+                    }
+                });
             } else {
+                this->sync_retry_delay_ms_ = 0;
+                this->cancel_timeout("sync_retry");
                 this->set_protocol_state(status->protocol);
             }
 
@@ -212,13 +224,19 @@ namespace secplus_gdo {
         gdo_config_t gdo_conf = {
             .uart_num = UART_NUM_1,
             .obst_from_status = true,
-            .invert_uart = true,
+            // Also selects the polarity of gdolib's bus-busy check (gdolib >= 25638d7)
+            .invert_uart = this->invert_rx_,
             .uart_tx_pin = (gpio_num_t)GDO_UART_TX_PIN,
             .uart_rx_pin = (gpio_num_t)GDO_UART_RX_PIN,
             .obst_in_pin = (gpio_num_t)-1,
         };
 
         gdo_init(&gdo_conf);
+        if (this->invert_rx_ != this->invert_tx_) {
+            // gdolib inverts both lines or neither; apply the TX setting separately
+            uart_set_line_inverse(UART_NUM_1, (this->invert_rx_ ? UART_SIGNAL_RXD_INV : 0) |
+                                              (this->invert_tx_ ? UART_SIGNAL_TXD_INV : 0));
+        }
         gdo_get_status(&this->status_);
         if (this->start_gdo_) {
             gdo_start(gdo_event_handler, this);
